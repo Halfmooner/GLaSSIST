@@ -468,10 +468,11 @@ class HAAssistApp:
             from animation_server import AnimationServer
             self.animation_server = AnimationServer()
             logger.info("Real animation server created")
-            if self.is_linux:
-                # WebKitGTK suspends JS for the unfocused click-through window,
-                # so the page cannot reliably clear its last frame - map/unmap
-                # the whole window on state changes instead.
+            if self.is_linux or platform.system() == "Windows":
+                # Linux: WebKitGTK suspends JS for the unfocused click-through
+                # window, so the page cannot reliably clear its last frame.
+                # Windows: the idle (invisible) overlay still swallows touch
+                # input. Either way, map/unmap the whole window on state changes.
                 self.animation_server.set_window_visibility_callback(
                     lambda visible: set_overlay_window_visible('GLaSSIST', visible))
         else:
@@ -1157,6 +1158,12 @@ class HAAssistApp:
 
                 self.hide_from_taskbar()
                 logger.setLevel(old_level)
+
+                # Start with the overlay unmapped while idle so it does not sit
+                # (invisibly) on top of other apps and eat their touch input.
+                if platform.system() == "Windows" and self.animations_enabled:
+                    if getattr(self.animation_server, "current_state", "hidden") == "hidden":
+                        set_overlay_window_visible('GLaSSIST', False)
 
                 # Open settings automatically if --settings flag was passed
                 if self.open_settings_on_start:

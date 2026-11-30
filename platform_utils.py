@@ -249,6 +249,44 @@ def _setup_gtk_overlay_window_linux(window_title):
         return True
     return False
 
+def _set_overlay_visible_windows(window_title, visible):
+    """Hide/show the overlay top-level window without stealing focus."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        hwnds = []
+
+        def enum_proc(hwnd, _lparam):
+            title = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(hwnd, title, 512)
+            cls = ctypes.create_unicode_buffer(512)
+            user32.GetClassNameW(hwnd, cls, 512)
+            if title.value == window_title and "WindowsForms10" in cls.value:
+                hwnds.append(hwnd)
+            return True
+
+        EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows(EnumWindowsProc(enum_proc), 0)
+
+        SW_HIDE = 0
+        SW_SHOWNOACTIVATE = 4
+        HWND_TOPMOST = -1
+        SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
+        for hwnd in hwnds:
+            if visible:
+                user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+                user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
+            else:
+                user32.ShowWindow(hwnd, SW_HIDE)
+        return bool(hwnds)
+    except Exception as e:
+        logger.error(f"Overlay visibility change failed (Windows): {e}")
+        return False
+
+
 def set_overlay_window_visible(window_title, visible):
     """
     Map/unmap the overlay window on state changes (Linux only).
@@ -257,7 +295,14 @@ def set_overlay_window_visible(window_title, visible):
     window, so the frontend cannot be trusted to clear its own last frame -
     hiding the whole window on the 'hidden' state is the reliable way to make
     the overlay disappear.
+
+    On Windows the overlay is marked WS_EX_TRANSPARENT, but the WebView2
+    child window still swallows touch input, so taps on whatever sits under
+    the (invisible) idle overlay never arrive. Hiding the window while idle
+    gives that screen area back.
     """
+    if platform.system() == "Windows":
+        return _set_overlay_visible_windows(window_title, visible)
     if platform.system() != "Linux":
         return False
     try:
