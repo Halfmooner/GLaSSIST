@@ -5,6 +5,7 @@ import json
 import asyncio
 import time
 import websockets
+import urllib.request
 import utils
 
 logger = utils.setup_logger()
@@ -30,6 +31,7 @@ class HomeAssistantClient:
         self.audio_url = None
         self._last_conversation_id = None
         self._last_conversation_ts = 0
+        self._last_conversation_key = None
         self.available_pipelines = []
         self.conversation_manager = None
         self.volumes_managed = False  # Flag to track if we're managing volumes
@@ -209,6 +211,37 @@ class HomeAssistantClient:
 
         return None
 
+    def _reset_entities(self):
+        raw = utils.get_env("HA_CONVERSATION_RESET_ENTITIES", "input_select.zhu_shou_ren_she")
+        return [e.strip() for e in (raw or "").split(",") if e.strip()]
+
+    def _fetch_state(self, entity_id):
+        scheme = "http" if self.host.startswith(('localhost', '127.0.0.1', '192.168.', '10.', '172.')) else "https"
+        req = urllib.request.Request(f"{scheme}://{self.host}/api/states/{entity_id}",
+                                     headers={"Authorization": f"Bearer {self.token}"})
+        try:
+            with urllib.request.urlopen(req, timeout=3) as r:
+                return json.loads(r.read().decode()).get("state")
+        except Exception:
+            return None
+
+    async def _conversation_reset_key(self):
+        """Current states of the watched entities, or None when nothing is watched/reachable."""
+        ents = self._reset_entities()
+        if not ents:
+            return None
+        loop = asyncio.get_event_loop()
+        states = await asyncio.gather(*[loop.run_in_executor(None, self._fetch_state, e) for e in ents])
+        if all(st is None for st in states):
+            return None
+        return tuple(states)
+
+    async def _remember_conversation_key(self):
+        try:
+            self._last_conversation_key = await self._conversation_reset_key()
+        except Exception:
+            self._last_conversation_key = None
+
     async def start_assist_pipeline(self, timeout_seconds=300):
         """Start Assist pipeline from STT to TTS stage with timeout."""
         logger.info("Starting Assist pipeline")
@@ -232,8 +265,15 @@ class HomeAssistantClient:
         conv_timeout = utils.get_env("HA_CONVERSATION_TIMEOUT", 300, int)
         if (conv_timeout > 0 and self._last_conversation_id
                 and time.time() - self._last_conversation_ts < conv_timeout):
-            pipeline_params["conversation_id"] = self._last_conversation_id
-            logger.info(f"🔗 Reusing conversation_id: {self._last_conversation_id}")
+            # Start fresh when a watched entity (e.g. the assistant persona) changed,
+            # because HA keeps the original system prompt for an ongoing conversation.
+            key = await self._conversation_reset_key()
+            if key is not None and self._last_conversation_key is not None and key != self._last_conversation_key:
+                logger.info("🔄 Watched entity changed since last turn, starting a new conversation")
+                self._last_conversation_id = None
+            else:
+                pipeline_params["conversation_id"] = self._last_conversation_id
+                logger.info(f"🔗 Reusing conversation_id: {self._last_conversation_id}")
         else:
             self._last_conversation_id = None
 
@@ -581,6 +621,7 @@ class HomeAssistantClient:
                         if conv_id:
                             self._last_conversation_id = conv_id
                             self._last_conversation_ts = time.time()
+                            asyncio.ensure_future(self._remember_conversation_key())
                             logger.info(f"🔗 Captured conversation_id: {conv_id}")
 
                     if (response_json.get("type") == "event" and
